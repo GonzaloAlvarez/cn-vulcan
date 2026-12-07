@@ -34,11 +34,13 @@ sudo ufw status | grep cn-vulcan                     # four rules
 |---|---|---|---|
 | `main` | NVMe (partition 4) | `home` 420 GB | `/home`, including GitLab's data under `~/cn-gitlab/data` |
 | `ssd` | Samsung SATA SSD 477 GB | `docker` 80 GB → `/srv/docker`; `ci` 200 GB → `/srv/ci`; about 197 GB free | Docker's stores; the CI daemon's store; later the artifact tier |
-| `hdd` | Seagate 931 GB + WD 466 GB | none yet | later the repository tier (image cache, package mirrors) |
+| `hdd` | Seagate 931 GB + WD 466 GB (1.36 TB) | none yet | later the repository tier (image cache, package mirrors) |
 
 `/` is only 31 GB. Docker 29 keeps images in containerd's store, which is **not** under `/var/lib/docker`, so both `/var/lib/docker` and `/var/lib/containerd` are bind mounts of directories on `/srv/docker`.
 
-When you create LVs on `hdd`, pin each to one drive (`lvcreate -n <name> -L <size> hdd /dev/disk/by-id/<drive>-part1`) or mirror it (`--type raid1 -m1`, up to 466 GB). A linear LV that spans both drives is lost when either fails. Both magnetic drives are about ten years old: check the SMART row on the dashboard before trusting them with a sole copy of anything.
+When you create LVs on `hdd`, pin each to one drive (`lvcreate -n <name> -L <size> hdd /dev/disk/by-id/<drive>-part1`) or mirror it (`--type raid1 -m1`, up to 466 GB). A linear LV that spans both drives is lost when either fails, and the two drives also differ in physical block size (4096 on the Seagate, 512 on the WD; LVM warns about it). Both magnetic drives are about ten years old, and the Seagate has three old uncorrectable-read entries in its error log (no reallocated or pending sectors): check the SMART row on the dashboard before trusting either with a sole copy of anything.
+
+**Kernel names are not stable on this host.** The SSD was `sdc` when Debian was installed and `sda` after the next reboot. Use `/dev/disk/by-id/…` (and `…-part1`) for anything done by hand: `pvremove`, `wipefs`, `smartctl`, `lvcreate` with a PV argument. The SMART dashboard labels drives by kernel name too; `smartctl_device{model_name=…}` tells which is which.
 
 Grow a volume online: `sudo lvextend -r -L +50G ssd/ci`.
 
