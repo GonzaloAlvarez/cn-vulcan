@@ -139,6 +139,9 @@ systemctl daemon-reload
 
 echo
 log "result:"
-findmnt -no TARGET,SOURCE,FSTYPE,SIZE,AVAIL /srv/docker /srv/ci /var/lib/docker /var/lib/containerd
+# findmnt takes ONE mountpoint per call (two arguments mean source + target).
+for d in /srv/docker /srv/ci /var/lib/docker /var/lib/containerd; do
+  findmnt -no TARGET,SOURCE,FSTYPE,SIZE,AVAIL "$d" || die "$d is not mounted"
+done
 echo
 log "next: reboot once and check the four mounts come back, then: amun docker"
