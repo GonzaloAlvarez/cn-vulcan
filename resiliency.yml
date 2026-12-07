@@ -1,0 +1,10 @@
+# amun-docker resiliency manifest — installs a docker-compose@cn-vulcan boot
+# unit + an /etc/cron.d reconcile job. See amun-docker README.
+# No nfs_mount: nothing here uses the NAS. Docker itself refuses to start
+# without its SSD volume (scripts/host-boot.sh), which gates every stack on
+# this host at once.
+boot:
+  enabled: true
+reconcile:
+  enabled: true
+  schedule: "*/5 * * * *"

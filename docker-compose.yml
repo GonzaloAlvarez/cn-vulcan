@@ -1,0 +1,158 @@
+# cn-vulcan — the host edge and host services of vulcan.lan (build + coding server).
+#
+# vulcan is a multi-stack host, so this stack plays the role cn-home plays on
+# kaiser and cn-authentik plays on neptune: it owns what exists ONCE per host.
+#   * traefik-lan (network_mode: host) owns 80/443 with step-ca leaves and the
+#     TCP entrypoint 2222 (GitLab git-over-SSH). Sibling stacks (cn-gitlab, and
+#     whatever comes later) publish their backends on 127.0.0.1:<port> and get
+#     a router in traefik-lan/dynamic.yml.tmpl — no shared Docker network.
+#   * watchtower is the ONE instance for this host (a second on the same
+#     socket collides). Pinned or migration-sensitive images opt out by label.
+#   * cockpit is the system console at https://system.vulcan.lan: LAN only (no
+#     Consul registration, no tailnet route), host network so it reaches the
+#     host's sshd on 127.0.0.1 and UFW keeps its port private.
+#   * node-exporter-lan, smartctl-exporter and promtail-lan report this HOST to
+#     kaiser's cn-observability (LAN plane). Stacks with a tailnet identity
+#     report their application to the VPS plane themselves.
+# No Tailscale sidecar here: nothing in this stack is served on the tailnet.
+# Docker-published ports bypass UFW, so nothing publishes on a LAN address;
+# the host-network services are gated by scripts/host-firewall.sh.
+services:
+  # ── LAN edge. step-ca ACME HTTP-01: pki validates through pfSense Unbound, so
+  # every name routed here needs a pfSense Host Override (cn-home LAN_HOSTS) as
+  # well as the Technitium record, and UFW must allow 80 from pki.
+  traefik-lan:
+    image: traefik:v3.6.9
+    network_mode: host
+    command:
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      # Traefik's default readTimeout is 60 s for the WHOLE request body, which
+      # cuts off container-image layer pushes and large `git push` over HTTPS.
+      - "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=600s"
+      # Git over SSH for GitLab. All addresses (not ${VULCAN_IP}) so Traefik
+      # starts even if the DHCP lease is late; UFW admits the LAN prefixes only.
+      - "--entrypoints.gitssh.address=:2222"
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"
+      # No file watch: CI containers on this host can exhaust inotify instances
+      # (kaiser, 2026-11), and a watch that fails to register silently serves
+      # no routes. setup.sh recreates this container when the render changes.
+      - "--providers.file.watch=false"
+      - "--certificatesresolvers.stepca.acme.caserver=https://${PKI_HOST:-pki.lan}:9000/acme/acme/directory"
+      - "--certificatesresolvers.stepca.acme.email=${ADMIN_EMAIL}"
+      - "--certificatesresolvers.stepca.acme.storage=/acme/acme.json"
+      - "--certificatesresolvers.stepca.acme.httpchallenge.entrypoint=web"
+      - "--log.level=INFO"
+    environment:
+      - LEGO_CA_CERTIFICATES=/certs/root_ca.crt
+    volumes:
+      - ./traefik-lan/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - traefik_lan_acme:/acme
+      - ./certs/root_ca.crt:/certs/root_ca.crt:ro
+    # Host-network Traefik ships an empty resolv.conf (cn-vaultwarden,
+    # 2026-06-23): pin every name it must dial.
+    extra_hosts:
+      - "${PKI_HOST:-pki.lan}:${PKI_ADDR:-10.0.0.250}"
+    restart: unless-stopped
+
+  # ── Cockpit web service (bastion mode). The container holds only cockpit-ws:
+  # at login it loads ./cockpit/id_cockpit into its ssh-agent, using the typed
+  # password as the key's passphrase, connects to the host's sshd on 127.0.0.1
+  # and pushes its Python bridge over that SSH session. Nothing from Cockpit is
+  # installed on the host except udisks2 for the Storage page
+  # (scripts/host-packages.sh). Bound to loopback: traefik-lan is the only way in.
+  # Not pinned: stateless, so the host Watchtower may update it.
+  cockpit:
+    image: quay.io/cockpit/ws:latest
+    network_mode: host
+    command: ["/container/label-run", "--no-tls", "--address", "127.0.0.1", "--port", "19090"]
+    environment:
+      - COCKPIT_SSH_KEY_PATH=/id_cockpit
+    volumes:
+      - ./cockpit/cockpit.conf:/etc/cockpit/cockpit.conf:ro
+      - ./cockpit/id_cockpit:/id_cockpit:ro
+      - ./cockpit/known_hosts:/etc/ssh/ssh_known_hosts:ro
+    restart: unless-stopped
+
+  # ── Host metrics for kaiser (10.1.1.140 scrapes ${VULCAN_IP}:9100; UFW hole
+  # from scripts/host-firewall.sh). The textfile dir carries amun-docker's
+  # resilience_* series for every stack on this host.
+  node-exporter-lan:
+    image: prom/node-exporter:latest
+    network_mode: host
+    pid: host
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/rootfs"
+      - "--web.listen-address=:9100"
+      # /var/lib/docker and /var/lib/containerd are bind mounts of /srv/docker
+      # (same filesystem, reported once), and everything below them is
+      # container plumbing.
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc|run|var/lib/docker|var/lib/containerd)($$|/)"
+      - "--collector.textfile.directory=/var/lib/node_exporter/textfile_collector"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+      - /var/lib/node_exporter/textfile_collector:/var/lib/node_exporter/textfile_collector:ro
+    restart: unless-stopped
+
+  # ── SMART for the four drives (NVMe, SATA SSD, two magnetic disks), scraped
+  # by kaiser on ${VULCAN_IP}:9633. Host network so UFW gates it; privileged
+  # because smartctl needs raw access to the controllers.
+  smartctl-exporter:
+    image: quay.io/prometheuscommunity/smartctl-exporter:v0.13.0
+    network_mode: host
+    privileged: true
+    user: root
+    volumes:
+      - /dev:/hostdev:ro
+    command:
+      - "--smartctl.path=/usr/sbin/smartctl"
+      - "--smartctl.interval=120s"
+      - "--web.listen-address=:9633"
+    restart: unless-stopped
+
+  # ── Logs for kaiser Loki: the host journal and THIS stack's containers.
+  # Other stacks on the host ship their own logs to the plane that owns them.
+  promtail-lan:
+    image: grafana/promtail:3.4.2
+    command: ["-config.file=/etc/promtail/promtail.yml"]
+    volumes:
+      - ./promtail/promtail.yml:/etc/promtail/promtail.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/log/journal:/var/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - /run/systemd/journal:/run/systemd/journal:ro
+      - promtail_positions:/tmp
+    restart: unless-stopped
+
+  # ── Watchtower: the ONE instance for vulcan (host-wide). Images that migrate
+  # state on boot or are deliberately pinned (gitlab, gitlab-runner, the CI
+  # daemon, local builds) carry com.centurylinklabs.watchtower.enable=false.
+  # It cannot see the containers CI jobs run: those live in the nested CI daemon.
+  watchtower:
+    image: containrrr/watchtower:latest
+    command:
+      - "--cleanup"
+      - "--schedule=0 0 4 * * *"
+      - "--notification-url=smtp://${SMTP_USERNAME}:${SMTP_PASSWORD}@${SMTP_HOST}:${SMTP_PORT}/?from=${SMTP_FROM}&to=${ALERT_EMAIL}&starttls=yes"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DOCKER_API_VERSION=1.45
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      driver: default
+      config:
+        # 172.30.11.0/24 — fleet sequence: cn-gitlab took .10, this stack .11.
+        - subnet: 172.30.11.0/24
+          ip_range: 172.30.11.128/25
+
+volumes:
+  traefik_lan_acme:
+  promtail_positions:

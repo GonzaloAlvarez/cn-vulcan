@@ -1,0 +1,26 @@
+# cn-vulcan Cockpit configuration — rendered by setup.sh (${SYSTEM_LAN_HOST}).
+# Mounted over /etc/cockpit/cockpit.conf, which REPLACES the container's
+# default-bastion.conf: the [Negotiate], [Basic] and [Ssh-Login] sections below
+# are that file's content and must stay, or key login stops working.
+[WebService]
+# Traefik terminates TLS (step-ca) and forwards plain HTTP on loopback.
+Origins = https://${SYSTEM_LAN_HOST} wss://${SYSTEM_LAN_HOST}
+ProtocolHeader = X-Forwarded-Proto
+ForwardedForHeader = X-Forwarded-For
+LoginTitle = vulcan
+# One target only: this host. The stock bastion config shows a "Connect to"
+# field that lets anyone at the login page try SSH against arbitrary hosts.
+LoginTo = false
+RequireHost = false
+
+[Negotiate]
+action = none
+
+[Basic]
+Command = /container/cockpit-auth-ssh-key
+
+[Ssh-Login]
+Command = /container/cockpit-auth-ssh-key
+
+[Session]
+IdleTimeout = 30

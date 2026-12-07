@@ -1,0 +1,49 @@
+# cn-vulcan promtail-lan — ships the host journal and this stack's container
+# logs to kaiser Loki (LAN plane). Rendered by setup.sh (${KAISER_IP}).
+# Labels stack="cn-vulcan", host="vulcan", source="lan". Other stacks on this
+# host are filtered out: each ships to the plane that owns it.
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://${KAISER_IP}:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 15s
+        filters:
+          - name: label
+            values: ["com.docker.compose.project=cn-vulcan"]
+    relabel_configs:
+      - source_labels: [__meta_docker_container_name]
+        regex: '/(.*)'
+        target_label: container
+      - source_labels: [__meta_docker_container_label_com_docker_compose_project]
+        target_label: project
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        target_label: service
+      - target_label: stack
+        replacement: cn-vulcan
+      - target_label: host
+        replacement: vulcan
+      - target_label: source
+        replacement: lan
+
+  - job_name: journal
+    journal:
+      max_age: 12h
+      path: /var/log/journal
+      labels:
+        job: systemd-journal
+        stack: cn-vulcan
+        host: vulcan
+        source: lan
+    relabel_configs:
+      - source_labels: [__journal__systemd_unit]
+        target_label: unit

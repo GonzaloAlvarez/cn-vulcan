@@ -1,0 +1,112 @@
+# cn-vulcan
+
+The host edge and host services of `vulcan.lan`, the homelab's build and coding server (HP ProDesk 600 G2 SFF, i7-6700, 62 GB, Debian 13, `10.0.0.231`).
+
+vulcan runs several stacks, so this repo holds what exists once per host, the way `cn-home` does on kaiser and `cn-authentik` does on neptune:
+
+| Piece | What it does |
+|---|---|
+| `traefik-lan` | Host-network Traefik: 80/443 with step-ca leaves, and TCP 2222 for GitLab's git-over-SSH. Sibling stacks publish on `127.0.0.1:<port>` and get a router in `traefik-lan/dynamic.yml.tmpl`. |
+| `cockpit` | System console at `https://system.vulcan.lan`, LAN only. |
+| `watchtower` | The one Watchtower for the host, with SMTP notifications. |
+| `node-exporter-lan`, `smartctl-exporter`, `promtail-lan` | Host metrics, SMART for the four drives and the journal, all to kaiser (`grafana.kaiser.lan`, dashboard *vulcan.lan overview*). |
+| `scripts/host-*.sh` | The sudo steps: disks, mounts and boot guards, firewall, packages. |
+
+Application stacks on this host: [cn-gitlab](../cn-gitlab/).
+
+## Health checks
+
+```sh
+docker compose -p cn-vulcan ps                       # six services Up
+findmnt /srv/docker /srv/ci /var/lib/docker /var/lib/containerd   # four mounts, all on the SSD
+df -h / /home /srv/docker /srv/ci
+sudo vgs; sudo lvs                                   # main, ssd (docker 80G + ci 200G), hdd (no LVs)
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9100/metrics   # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9633/metrics   # 200
+curl -sI https://system.vulcan.lan | head -1         # 200, step-ca leaf
+sudo ufw status | grep cn-vulcan                     # four rules
+~/dev/amun-docker/verify --host vulcan.lan           # from the Mac
+```
+
+## Storage layout
+
+| VG | Drives | LVs | Purpose |
+|---|---|---|---|
+| `main` | NVMe (partition 4) | `home` 420 GB | `/home`, including GitLab's data under `~/cn-gitlab/data` |
+| `ssd` | Samsung SATA SSD 477 GB | `docker` 80 GB → `/srv/docker`; `ci` 200 GB → `/srv/ci`; about 197 GB free | Docker's stores; the CI daemon's store; later the artifact tier |
+| `hdd` | Seagate 931 GB + WD 466 GB | none yet | later the repository tier (image cache, package mirrors) |
+
+`/` is only 31 GB. Docker 29 keeps images in containerd's store, which is **not** under `/var/lib/docker`, so both `/var/lib/docker` and `/var/lib/containerd` are bind mounts of directories on `/srv/docker`.
+
+When you create LVs on `hdd`, pin each to one drive (`lvcreate -n <name> -L <size> hdd /dev/disk/by-id/<drive>-part1`) or mirror it (`--type raid1 -m1`, up to 466 GB). A linear LV that spans both drives is lost when either fails. Both magnetic drives are about ten years old: check the SMART row on the dashboard before trusting them with a sole copy of anything.
+
+Grow a volume online: `sudo lvextend -r -L +50G ssd/ci`.
+
+## First install
+
+Order matters: the disks and mounts come before Docker.
+
+1. **Address.** pfSense static mapping `10.0.0.231` for MAC `dc:4a:3e:67:bb:8a` (cn-home `LAN_STATIC_MAPPINGS`), DNS records in `cn-dnsdhcpd/dns/records.tsv` and pfSense Host Overrides in cn-home `LAN_HOSTS` for `system.vulcan.lan`, `gitlab.vulcan.lan`, `gitlab.lab.gn.al`, `registry.lab.gn.al`, `pages.lab.gn.al`. Reboot to take the lease. The address must stay outside `10.0.0.192/27`, which `k8s-router` advertises to the tailnet.
+2. **Disks.** Review the plan, then apply:
+   ```sh
+   ./scripts/host-storage.sh              # prints every disk, its serial and the plan
+   sudo ./scripts/host-storage.sh --apply
+   ./scripts/host-boot.sh
+   sudo ./scripts/host-boot.sh --apply
+   sudo reboot                            # the four mounts must come back on their own
+   ```
+3. **Docker.** `sudo apt-get update` must be clean, then `amun docker`. Check `df -h /` does not grow after a `docker pull`.
+4. **Secrets.** `kauket request vulcan` on the host (once), `kauket approve` on the Mac, then `kauket get vulcan.cn_vulcan_env`.
+5. **Host steps and the stack.**
+   ```sh
+   sudo ./scripts/host-packages.sh
+   sudo ./scripts/host-firewall.sh
+   ./setup.sh          # from an interactive shell the first time: it asks for the Cockpit passphrase
+   amun docker         # installs docker-compose@cn-vulcan and the reconcile cron
+   ```
+6. **Monitoring.** `./grafana/build-dashboards.py` writes the dashboard into `../cn-observability`; the scrape jobs and alerts are in that repo. Deploy with `~/dev/cn-home/deploy --with-observability`.
+
+## Deploy a change
+
+```sh
+cd ~/cn-vulcan && git pull && ./setup.sh
+```
+
+`setup.sh` re-renders the three templates and recreates only the containers whose rendered file changed. Traefik does not watch its file here (CI containers can exhaust inotify instances, and a failed watch serves no routes), so a route change is a recreate of `traefik-lan`: a few seconds without LAN ingress on this host, including git SSH.
+
+To add a stack to this host: publish its backend on `127.0.0.1:<port>`, add routers inside the `LLM-AGENT EDIT TARGET` block of `traefik-lan/dynamic.yml.tmpl`, add any new variable to the `envsubst` list in `setup.sh` and to `.env.example`, register the names in Technitium and pfSense, then `./setup.sh`.
+
+## Cockpit
+
+The container is only the Cockpit web service. At login it decrypts `cockpit/id_cockpit` with the password you type, connects to the host's sshd on `127.0.0.1` as the user you typed, and pushes its bridge over that session. So:
+
+- **User** is `gonzalo`; **password** is the passphrase of `cockpit/id_cockpit`, chosen the first time `./setup.sh` runs interactively. A key without a passphrase is refused, because Cockpit would then accept any password.
+- The public key is in `~/.ssh/authorized_keys` with `from="127.0.0.1,::1"`, so it is useless from anywhere but this host. The host's sshd stays key-only.
+- Administrative access uses the account's passwordless sudo.
+- The Storage page needs `udisks2` and `udisks2-lvm2` on the host. Networking and Software Updates stay empty: the host uses ifupdown, not NetworkManager, and has no PackageKit.
+- **LAN only.** There is no Consul registration and no tailnet route, and the router refuses `10.1.1.158` (infra-exit), which is the address tailnet clients arrive from when they use the LAN subnet route. Break-glass from outside is SSH to the host.
+
+Change the password: delete `cockpit/id_cockpit*`, remove the old `cockpit@vulcan` line from `~/.ssh/authorized_keys`, run `./setup.sh`. Nothing else depends on the key, so it is not in Kauket.
+
+## State, backup, restore
+
+Stateless apart from two things, neither backed up by design:
+
+| State | Where | After a loss |
+|---|---|---|
+| step-ca certificates | volume `traefik_lan_acme` | re-issued on start (7-day leaves) |
+| Cockpit key | `cockpit/id_cockpit*` | `./setup.sh` creates a new one |
+
+`.env` is `vulcan.cn_vulcan_env` in Kauket. The LVM layout is reproducible from `scripts/host-storage.sh`.
+
+## Updates
+
+Watchtower runs daily at 04:00 for every container on the host that does not carry `com.centurylinklabs.watchtower.enable=false`. Pinned here: `traefik:v3.6.9` (fleet-wide pin; move with the other hosts) and `smartctl-exporter:v0.13.0` (same pin as kaiser, so both feed one dashboard; move together). GitLab, its runner and the CI daemon are pinned and upgraded deliberately from cn-gitlab.
+
+## Troubleshooting
+
+- **`TRAEFIK DEFAULT CERT` on a name.** step-ca HTTP-01 failed: the name is missing in Technitium or in pfSense's Host Overrides, or UFW does not admit port 80 from pki.
+- **Docker does not start after a reboot.** `systemctl status docker` shows which guard refused: a missing mount (`findmnt /var/lib/docker`; check the SSD and `sudo vgs`) or no network yet (`cn-vulcan-wait-network`, retried by systemd until the lease arrives).
+- **A route change has no effect.** The file provider does not watch; run `./setup.sh`.
+- **Cockpit login fails with the right password.** `docker compose logs cockpit` and `journalctl -u ssh | tail`. Usual causes: the `authorized_keys` line was removed, or the host key changed (`./setup.sh` rewrites `cockpit/known_hosts`, then recreate `cockpit`).
+- **After an unexpected reboot**, sweep for containers that snapshotted an empty resolver: `sudo sh -c 'grep -l "NO EXTERNAL NAMESERVERS" /var/lib/docker/containers/*/resolv.conf'` and recreate what it lists.

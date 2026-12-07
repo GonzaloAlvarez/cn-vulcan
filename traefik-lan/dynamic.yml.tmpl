@@ -1,0 +1,101 @@
+# cn-vulcan traefik-lan dynamic config — rendered by setup.sh with envsubst
+# scoped to the variables named in setup.sh, so Traefik's own ${1} survives.
+# The file provider does NOT watch (see docker-compose.yml): after any change
+# run ./setup.sh, which re-renders and recreates traefik-lan.
+http:
+  middlewares:
+    https-redirect:
+      redirectScheme:
+        scheme: https
+        permanent: true
+
+    # ── GitLab canonical-URL redirect ────────────────────────────────────
+    # ${GITLAB_LAN_ALIAS} → ${GITLAB_HOST} (301). GitLab has ONE origin: its
+    # external_url is baked into clone URLs, OIDC callbacks, registry tokens
+    # and runner config. A second hostname must redirect, never proxy.
+    gitlab-canonical:
+      redirectRegex:
+        regex: "^https://[^/]+/(.*)"
+        replacement: "https://${GITLAB_HOST}/${1}"
+        permanent: true
+
+  routers:
+    # Catch-all: any HTTP request hitting :80 is bumped to :443 (ACME HTTP-01
+    # is answered by Traefik before routers, so this does not break step-ca).
+    http-catchall:
+      rule: "HostRegexp(`.+`)"
+      entryPoints: [web]
+      middlewares: [https-redirect]
+      service: noop@internal
+      priority: 1
+
+    # ── Cockpit (this stack). LAN only: there is no tailnet route, and the
+    # rule also refuses ${TAILNET_ROUTER_IP} — tailnet clients using the LAN
+    # subnet route arrive SNATed from infra-exit, and would otherwise count
+    # as "on the LAN". Cockpit has its own login (no Authentik gate, so the
+    # system console still works while neptune is down).
+    system-lan:
+      rule: "Host(`${SYSTEM_LAN_HOST}`) && !ClientIP(`${TAILNET_ROUTER_IP}/32`)"
+      entryPoints: [websecure]
+      service: cockpit
+      tls:
+        certResolver: stepca
+
+    # ══ LLM-AGENT EDIT TARGET — co-tenant routers ═════════════════════════
+    # One block per stack on this host: a router per hostname (each gets its
+    # own step-ca leaf, so one failed validation cannot take the others down)
+    # pointing at the stack's 127.0.0.1:<port> publish. Add the names to
+    # cn-dnsdhcpd records.tsv AND cn-home LAN_HOSTS first.
+
+    # ── cn-gitlab: the LAN copies of the three canonical names. GitLab's
+    # bundled nginx serves all three on one port and routes by Host.
+    gitlab-lan:
+      rule: "Host(`${GITLAB_HOST}`)"
+      entryPoints: [websecure]
+      service: gitlab
+      tls:
+        certResolver: stepca
+    registry-lan:
+      rule: "Host(`${REGISTRY_HOST}`)"
+      entryPoints: [websecure]
+      service: gitlab
+      tls:
+        certResolver: stepca
+    pages-lan:
+      rule: "Host(`${PAGES_HOST}`)"
+      entryPoints: [websecure]
+      service: gitlab
+      tls:
+        certResolver: stepca
+    gitlab-alias:
+      rule: "Host(`${GITLAB_LAN_ALIAS}`)"
+      entryPoints: [websecure]
+      middlewares: [gitlab-canonical]
+      service: noop@internal
+      tls:
+        certResolver: stepca
+    # ══ end of edit target ════════════════════════════════════════════════
+
+  services:
+    cockpit:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:19090"
+    gitlab:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:18080"
+
+tcp:
+  routers:
+    # Git over SSH: ssh://git@${GITLAB_HOST}:2222/<group>/<project>.git.
+    # GitLab's sshd authenticates by key; UFW limits the port to LAN prefixes.
+    gitssh:
+      rule: "HostSNI(`*`)"
+      entryPoints: [gitssh]
+      service: gitlab-ssh
+  services:
+    gitlab-ssh:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:12222"

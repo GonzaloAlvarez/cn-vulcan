@@ -1,0 +1,12 @@
+# secrets and rendered/runtime state — never committed
+.env
+certs/
+traefik-lan/dynamic.yml
+promtail/promtail.yml
+cockpit/cockpit.conf
+cockpit/id_cockpit
+cockpit/id_cockpit.pub
+cockpit/known_hosts
+*.bak
+.DS_Store
+__pycache__/
