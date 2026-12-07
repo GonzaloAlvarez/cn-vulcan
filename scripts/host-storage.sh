@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # cn-vulcan/scripts/host-storage.sh — one-time LVM layout for vulcan's data disks.
 #
-#   ./scripts/host-storage.sh            # plan: show every disk and what would happen
+#   sudo ./scripts/host-storage.sh            # plan: show every disk and what would happen
 #   sudo ./scripts/host-storage.sh --apply
+# (without sudo the plan still prints, but disks show as "unknown": reading
+# their signatures needs root)
 #
 # Result (the NVMe with / and VG `main` is never touched):
 #   VG ssd  = the SATA SSD            LV docker (80G, ext4)  -> /srv/docker
@@ -63,6 +65,8 @@ part_count() { lsblk -nrpo NAME,TYPE "$1" | awk '$2=="part"' | wc -l | tr -d ' '
 disk_state() {
   local dev="$1" n sigs part ptype
   [[ -b "$dev" ]] || { echo "dirty:not a block device"; return; }
+  # Signatures can only be read as root. Without it the disk would LOOK clean.
+  [[ -r "$dev" ]] || { echo "unknown"; return; }
   if lsblk -nro MOUNTPOINTS "$dev" | grep -q .; then echo "dirty:something on it is mounted"; return; fi
   n="$(part_count "$dev")"
   if [[ "$n" == "0" ]]; then
@@ -103,17 +107,27 @@ for d in "${ALL_DISKS[@]}"; do
     "$(lsblk -dno NAME,SIZE,MODEL,SERIAL,ROTA "$real" | tr -s ' ')" "${STATE[$d]}"
 done
 
+UNKNOWN=0
 for d in "${ALL_DISKS[@]}"; do
   case "${STATE[$d]}" in
     dirty:*) die "$d is not pristine (${STATE[$d]#dirty:}). Nothing was changed. Clear it by hand if it is really meant for this layout." ;;
+    unknown) UNKNOWN=1 ;;
   esac
 done
+if (( UNKNOWN )); then
+  echo
+  log "state 'unknown': reading a disk's signatures needs root. For a real plan run: sudo $0"
+  (( ! APPLY )) || die "--apply needs root (sudo)"
+fi
 
 echo
 log "plan:"
 for d in "${ALL_DISKS[@]}"; do
-  if [[ "${STATE[$d]}" == pristine ]]; then echo "  $d: GPT label + one Linux LVM partition, pvcreate"
-  else echo "  $d: already partitioned as an LVM PV — skip"; fi
+  case "${STATE[$d]}" in
+    pristine) echo "  $d: GPT label + one Linux LVM partition, pvcreate" ;;
+    unknown)  echo "  $d: (not inspected) GPT label + one Linux LVM partition, pvcreate — only if it turns out pristine" ;;
+    *)        echo "  $d: already partitioned as an LVM PV — skip" ;;
+  esac
 done
 echo "  VG $SSD_VG  <- $SSD_DISK"
 echo "  VG $HDD_VG  <- ${HDDS[*]}"

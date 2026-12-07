@@ -49,9 +49,9 @@ Order matters: the disks and mounts come before Docker.
 1. **Address.** pfSense static mapping `10.0.0.231` for MAC `dc:4a:3e:67:bb:8a` (cn-home `LAN_STATIC_MAPPINGS`), DNS records in `cn-dnsdhcpd/dns/records.tsv` and pfSense Host Overrides in cn-home `LAN_HOSTS` for `system.vulcan.lan`, `gitlab.vulcan.lan`, `gitlab.lab.gn.al`, `registry.lab.gn.al`, `pages.lab.gn.al`. Reboot to take the lease. The address must stay outside `10.0.0.192/27`, which `k8s-router` advertises to the tailnet.
 2. **Disks.** Review the plan, then apply:
    ```sh
-   ./scripts/host-storage.sh              # prints every disk, its serial and the plan
+   sudo ./scripts/host-storage.sh         # prints every disk, its serial, its state and the plan
    sudo ./scripts/host-storage.sh --apply
-   ./scripts/host-boot.sh
+   ./scripts/host-boot.sh                 # prints what would change
    sudo ./scripts/host-boot.sh --apply
    sudo reboot                            # the four mounts must come back on their own
    ```
