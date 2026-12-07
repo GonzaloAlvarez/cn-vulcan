@@ -8,15 +8,15 @@
 #   2. fetches the step-ca root once
 #   3. renders traefik-lan/dynamic.yml, cockpit/cockpit.conf and
 #      promtail/promtail.yml from .env
-#   4. wires the Cockpit login key (see README "Cockpit"): the key itself is
-#      created once, interactively, because its passphrase is the login password
+#   4. pins the host's SSH key for Cockpit, which signs in to this host over
+#      SSH on loopback with the account's own password (see README "Cockpit")
 #   5. brings the stack up and recreates the containers whose rendered config
 #      changed (single-file bind mounts; Traefik does not watch its file)
 #
 #   sudo ./scripts/host-storage.sh --apply && sudo ./scripts/host-boot.sh --apply
 #   amun docker
 #   kauket get vulcan.cn_vulcan_env       # installs .env (0600)
-#   sudo ./scripts/host-packages.sh && sudo ./scripts/host-firewall.sh
+#   sudo ./scripts/host-packages.sh && sudo ./scripts/host-firewall.sh && sudo ./scripts/host-cockpit.sh
 #   ./setup.sh
 #   amun docker                           # resiliency units for this stack
 set -euo pipefail
@@ -71,50 +71,31 @@ SYSTEM_LAN_HOST="$(env_get SYSTEM_LAN_HOST)" \
   envsubst '${SYSTEM_LAN_HOST}' < cockpit/cockpit.conf.tmpl > cockpit/cockpit.conf
 KAISER_IP="$KAISER_IP" envsubst '${KAISER_IP}' < promtail/promtail.yml.tmpl > promtail/promtail.yml
 
-# ── Cockpit login key ───────────────────────────────────────────────────────
-# The passphrase of cockpit/id_cockpit IS the Cockpit login password (the
-# container decrypts the key with whatever is typed at the login page), so the
-# key is created interactively and an unencrypted key is refused.
-COCKPIT=1
-if [[ ! -f cockpit/id_cockpit ]]; then
-  if [[ -t 0 ]]; then
-    log "creating the Cockpit login key — choose a passphrase; it becomes the Cockpit password for user $USER"
-    ssh-keygen -q -t ed25519 -C "cockpit@vulcan" -f cockpit/id_cockpit
-  else
-    COCKPIT=0
-    warn "cockpit/id_cockpit is missing and this is not a terminal — skipping Cockpit. Run ./setup.sh once from an interactive shell."
+# ── Cockpit ─────────────────────────────────────────────────────────────────
+# Cockpit signs in to this host over SSH on loopback with the account's own
+# password, so there is nothing to generate: pin the host key, and retire the
+# dedicated login key that the first version of this stack used.
+hostkey="$(awk '{print $1" "$2}' /etc/ssh/ssh_host_ed25519_key.pub)"
+printf '127.0.0.1 %s\nlocalhost %s\n' "$hostkey" "$hostkey" > cockpit/known_hosts
+if [[ -f cockpit/id_cockpit.pub ]]; then
+  old_blob="$(awk '{print $2}' cockpit/id_cockpit.pub)"
+  if [[ -n "$old_blob" && -f ~/.ssh/authorized_keys ]] && grep -qF "$old_blob" ~/.ssh/authorized_keys; then
+    log "retiring the old Cockpit login key (removing it from ~/.ssh/authorized_keys)"
+    grep -vF "$old_blob" ~/.ssh/authorized_keys > ~/.ssh/.authorized_keys.new || true
+    chmod 0600 ~/.ssh/.authorized_keys.new && mv ~/.ssh/.authorized_keys.new ~/.ssh/authorized_keys
   fi
-fi
-if (( COCKPIT )); then
-  if ssh-keygen -y -P "" -f cockpit/id_cockpit >/dev/null 2>&1; then
-    die "cockpit/id_cockpit has NO passphrase: Cockpit would accept any password. Delete it and re-run ./setup.sh."
-  fi
-  [[ -f cockpit/id_cockpit.pub ]] || die "cockpit/id_cockpit.pub is missing (regenerate the pair)"
-  chmod 0600 cockpit/id_cockpit
-  pub_blob="$(awk '{print $2}' cockpit/id_cockpit.pub)"
-  mkdir -p ~/.ssh && chmod 0700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 0600 ~/.ssh/authorized_keys
-  if ! grep -qF "$pub_blob" ~/.ssh/authorized_keys; then
-    log "authorizing the Cockpit key for $USER (loopback sources only)"
-    printf 'from="127.0.0.1,::1" %s\n' "$(cat cockpit/id_cockpit.pub)" >> ~/.ssh/authorized_keys
-  fi
-  # Pin the host key instead of trusting on first use.
-  hostkey="$(awk '{print $1" "$2}' /etc/ssh/ssh_host_ed25519_key.pub)"
-  printf '127.0.0.1 %s\nlocalhost %s\n' "$hostkey" "$hostkey" > cockpit/known_hosts
+  rm -f cockpit/id_cockpit cockpit/id_cockpit.pub
 fi
 
 # ── bring the stack up ──────────────────────────────────────────────────────
 log "docker compose config --quiet"
-if (( COCKPIT )); then SERVICES=(); else
-  # The bind sources for cockpit do not exist yet; Docker would create them as directories.
-  mapfile -t SERVICES < <(docker compose config --services | grep -vx cockpit)
-fi
 docker compose config --quiet
 log "docker compose up -d"
-if (( COCKPIT )); then docker compose up -d --remove-orphans; else docker compose up -d "${SERVICES[@]}"; fi
+docker compose up -d --remove-orphans
 
 recreate=()
 [[ "$before_traefik" != none && "$before_traefik" != "$(sha traefik-lan/dynamic.yml)" ]] && recreate+=(traefik-lan)
-(( COCKPIT )) && [[ "$before_cockpit" != none && "$before_cockpit" != "$(sha cockpit/cockpit.conf)" ]] && recreate+=(cockpit)
+[[ "$before_cockpit" != none && "$before_cockpit" != "$(sha cockpit/cockpit.conf)" ]] && recreate+=(cockpit)
 [[ "$before_promtail" != none && "$before_promtail" != "$(sha promtail/promtail.yml)" ]] && recreate+=(promtail-lan)
 if (( ${#recreate[@]} )); then
   log "rendered config changed — recreating: ${recreate[*]}"
@@ -126,9 +107,9 @@ log "checks"
 code() { curl -s -o /dev/null -m 5 -w '%{http_code}' "$@" || true; }
 c="$(code http://127.0.0.1:9100/metrics)";  [[ "$c" == 200 ]] && echo "  node-exporter-lan: ok"   || warn "node-exporter-lan answered '$c' on :9100"
 c="$(code http://127.0.0.1:9633/metrics)";  [[ "$c" == 200 ]] && echo "  smartctl-exporter: ok"   || warn "smartctl-exporter answered '$c' on :9633"
-if (( COCKPIT )); then
-  c="$(code http://127.0.0.1:19090/)";      [[ "$c" =~ ^(200|401)$ ]] && echo "  cockpit: listening"  || warn "cockpit answered '$c' on 127.0.0.1:19090 (docker compose logs cockpit)"
-fi
+c="$(code http://127.0.0.1:19090/)";        [[ "$c" =~ ^(200|401)$ ]] && echo "  cockpit: listening"  || warn "cockpit answered '$c' on 127.0.0.1:19090 (docker compose logs cockpit)"
+[[ -f /etc/ssh/sshd_config.d/10-cn-vulcan-cockpit.conf ]] \
+  || warn "sshd does not accept passwords from loopback: Cockpit logins will fail — run: sudo ./scripts/host-cockpit.sh"
 c="$(code -k --resolve "$(env_get SYSTEM_LAN_HOST):443:127.0.0.1" "https://$(env_get SYSTEM_LAN_HOST)/")"
 [[ "$c" =~ ^(200|401)$ ]] && echo "  traefik-lan -> cockpit: $c" || warn "https://$(env_get SYSTEM_LAN_HOST) answered '$c' through traefik-lan"
 ufw_out="$(sudo -n /usr/sbin/ufw status 2>/dev/null || true)"
@@ -140,7 +121,7 @@ dpkg -s udisks2-lvm2 >/dev/null 2>&1 || warn "udisks2-lvm2 is not installed (Coc
 cat <<SUMMARY
 
 cn-vulcan is up.
-  Cockpit:  https://$(env_get SYSTEM_LAN_HOST)   (LAN only; user $USER, password = the Cockpit key passphrase)
+  Cockpit:  https://$(env_get SYSTEM_LAN_HOST)   (LAN only; sign in with a host account, e.g. $USER, and its password)
   Metrics:  ${VULCAN_IP}:9100 (node) and :9633 (SMART) — kaiser (${KAISER_IP}) only; dashboard on https://grafana.kaiser.lan
   Edge:     80/443 (step-ca) and 2222 (git SSH) for the stacks on this host
 Next: amun docker (first time) · add co-tenant routers in traefik-lan/dynamic.yml.tmpl.

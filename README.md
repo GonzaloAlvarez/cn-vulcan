@@ -10,7 +10,7 @@ vulcan runs several stacks, so this repo holds what exists once per host, the wa
 | `cockpit` | System console at `https://system.vulcan.lan`, LAN only. |
 | `watchtower` | The one Watchtower for the host, with SMTP notifications. |
 | `node-exporter-lan`, `smartctl-exporter`, `promtail-lan` | Host metrics, SMART for the four drives and the journal, all to kaiser (`grafana.kaiser.lan`, dashboard *vulcan.lan overview*). |
-| `scripts/host-*.sh` | The sudo steps: disks, mounts and boot guards, firewall, packages. |
+| `scripts/host-*.sh` | The sudo steps: disks, mounts and boot guards, firewall, packages, the sshd exception for Cockpit. |
 
 Application stacks on this host: [cn-gitlab](../cn-gitlab/).
 
@@ -64,7 +64,8 @@ Order matters: the disks and mounts come before Docker.
    ```sh
    sudo ./scripts/host-packages.sh
    sudo ./scripts/host-firewall.sh
-   ./setup.sh          # from an interactive shell the first time: it asks for the Cockpit passphrase
+   sudo ./scripts/host-cockpit.sh     # sshd: passwords from loopback only, for Cockpit
+   ./setup.sh
    amun docker         # installs docker-compose@cn-vulcan and the reconcile cron
    ```
 6. **Monitoring.** `./grafana/build-dashboards.py` writes the dashboard into `../cn-observability`; the scrape jobs and alerts are in that repo. Deploy with `~/dev/cn-home/deploy --with-observability`.
@@ -81,24 +82,24 @@ To add a stack to this host: publish its backend on `127.0.0.1:<port>`, add rout
 
 ## Cockpit
 
-The container is only the Cockpit web service. At login it decrypts `cockpit/id_cockpit` with the password you type, connects to the host's sshd on `127.0.0.1` as the user you typed, and pushes its bridge over that session. So:
+Sign in at `https://system.vulcan.lan` with a **host account and its password**, for example `gonzalo` and its Linux (PAM) password.
 
-- **User** is `gonzalo`; **password** is the passphrase of `cockpit/id_cockpit`, chosen the first time `./setup.sh` runs interactively. A key without a passphrase is refused, because Cockpit would then accept any password.
-- The public key is in `~/.ssh/authorized_keys` with `from="127.0.0.1,::1"`, so it is useless from anywhere but this host. The host's sshd stays key-only.
-- Administrative access uses the account's passwordless sudo.
+The container is only the Cockpit web service. It takes the user name and password from the login page, logs in to the host's sshd on `127.0.0.1` with them, and pushes its bridge over that SSH session. So:
+
+- The host's sshd is key-only (amun). `scripts/host-cockpit.sh` adds one exception, in `/etc/ssh/sshd_config.d/10-cn-vulcan-cockpit.conf`: passwords are accepted for connections coming **from the host itself** (`Match Address 127.0.0.1,::1`). From the LAN and the tailnet sshd still offers public keys only. `sudo ./scripts/host-cockpit.sh --remove` takes the exception away again (Cockpit logins then fail).
+- Changing the password is `passwd` on the host. Any account that can log in to the host can log in to Cockpit; what it may do there is what it may do on the host.
+- Administrative access uses the account's sudo rights (`gonzalo`: passwordless).
 - The Storage page needs `udisks2` and `udisks2-lvm2` on the host. Networking and Software Updates stay empty: the host uses ifupdown, not NetworkManager, and has no PackageKit.
 - **LAN only.** There is no Consul registration and no tailnet route, and the router refuses `10.1.1.158` (infra-exit), which is the address tailnet clients arrive from when they use the LAN subnet route. Break-glass from outside is SSH to the host.
-
-Change the password: delete `cockpit/id_cockpit*`, remove the old `cockpit@vulcan` line from `~/.ssh/authorized_keys`, run `./setup.sh`. Nothing else depends on the key, so it is not in Kauket.
+- The login page is a place where the account password can be guessed from the LAN, a few tries per SSH connection. Keep that password a real one. (Accepted by the operator on 2026-12-07 in exchange for signing in with the normal account.)
 
 ## State, backup, restore
 
-Stateless apart from two things, neither backed up by design:
+Stateless apart from the certificates, which are not backed up by design:
 
 | State | Where | After a loss |
 |---|---|---|
 | step-ca certificates | volume `traefik_lan_acme` | re-issued on start (7-day leaves) |
-| Cockpit key | `cockpit/id_cockpit*` | `./setup.sh` creates a new one |
 
 `.env` is `vulcan.cn_vulcan_env` in Kauket. The LVM layout is reproducible from `scripts/host-storage.sh`.
 
@@ -111,5 +112,5 @@ Watchtower runs daily at 04:00 for every container on the host that does not car
 - **`TRAEFIK DEFAULT CERT` on a name.** step-ca HTTP-01 failed: the name is missing in Technitium or in pfSense's Host Overrides, or UFW does not admit port 80 from pki.
 - **Docker does not start after a reboot.** `systemctl status docker` shows which guard refused: a missing mount (`findmnt /var/lib/docker`; check the SSD and `sudo vgs`) or no network yet (`cn-vulcan-wait-network`, retried by systemd until the lease arrives).
 - **A route change has no effect.** The file provider does not watch; run `./setup.sh`.
-- **Cockpit login fails with the right password.** `docker compose logs cockpit` and `journalctl -u ssh | tail`. Usual causes: the `authorized_keys` line was removed, or the host key changed (`./setup.sh` rewrites `cockpit/known_hosts`, then recreate `cockpit`).
+- **Cockpit login fails with the right password.** `journalctl -u ssh | tail` shows what sshd saw. "Failed password … from 127.0.0.1" means the password is wrong for that account. No password attempt at all means the loopback exception is missing (`sudo ./scripts/host-cockpit.sh`; check with `sudo sshd -T -C user=gonzalo,host=localhost,addr=127.0.0.1 | grep passwordauthentication`). A host-key error in `docker compose logs cockpit` means the host key changed: `./setup.sh` rewrites `cockpit/known_hosts`, then recreate `cockpit`.
 - **After an unexpected reboot**, sweep for containers that snapshotted an empty resolver: `sudo sh -c 'grep -l "NO EXTERNAL NAMESERVERS" /var/lib/docker/containers/*/resolv.conf'` and recreate what it lists.

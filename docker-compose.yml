@@ -10,7 +10,8 @@
 #     socket collides). Pinned or migration-sensitive images opt out by label.
 #   * cockpit is the system console at https://system.vulcan.lan: LAN only (no
 #     Consul registration, no tailnet route), host network so it reaches the
-#     host's sshd on 127.0.0.1 and UFW keeps its port private.
+#     host's sshd on 127.0.0.1 and UFW keeps its port private. You sign in
+#     with a host account and its password.
 #   * node-exporter-lan, smartctl-exporter and promtail-lan report this HOST to
 #     kaiser's cn-observability (LAN plane). Stacks with a tailnet identity
 #     report their application to the VPS plane themselves.
@@ -56,21 +57,20 @@ services:
     restart: unless-stopped
 
   # ── Cockpit web service (bastion mode). The container holds only cockpit-ws:
-  # at login it loads ./cockpit/id_cockpit into its ssh-agent, using the typed
-  # password as the key's passphrase, connects to the host's sshd on 127.0.0.1
-  # and pushes its Python bridge over that SSH session. Nothing from Cockpit is
-  # installed on the host except udisks2 for the Storage page
+  # it logs in to the host's sshd on 127.0.0.1 with the user name and password
+  # typed at the login page — the host's own accounts — and pushes its Python
+  # bridge over that SSH session. sshd accepts passwords from loopback only
+  # (scripts/host-cockpit.sh); everywhere else it stays key-only. Nothing from
+  # Cockpit is installed on the host except udisks2 for the Storage page
   # (scripts/host-packages.sh). Bound to loopback: traefik-lan is the only way in.
   # Not pinned: stateless, so the host Watchtower may update it.
   cockpit:
     image: quay.io/cockpit/ws:latest
     network_mode: host
     command: ["/container/label-run", "--no-tls", "--address", "127.0.0.1", "--port", "19090"]
-    environment:
-      - COCKPIT_SSH_KEY_PATH=/id_cockpit
     volumes:
       - ./cockpit/cockpit.conf:/etc/cockpit/cockpit.conf:ro
-      - ./cockpit/id_cockpit:/id_cockpit:ro
+      # The host's SSH host key, pinned (rendered by setup.sh).
       - ./cockpit/known_hosts:/etc/ssh/ssh_known_hosts:ro
     restart: unless-stopped
 

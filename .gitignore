@@ -4,6 +4,7 @@ certs/
 traefik-lan/dynamic.yml
 promtail/promtail.yml
 cockpit/cockpit.conf
+# leftovers of the retired key-based Cockpit login
 cockpit/id_cockpit
 cockpit/id_cockpit.pub
 cockpit/known_hosts
