@@ -55,6 +55,7 @@ Order matters: the disks and mounts come before Docker.
    sudo ./scripts/host-boot.sh --apply
    sudo reboot                            # the four mounts must come back on their own
    ```
+   A wiped partition table does not mean an empty disk: old filesystems survive underneath and reappear once a partition is created at the same offset. The script probes each new partition and stops if it finds anything; `ALLOW_OLD_DATA=1` lets it continue once you have looked. `sudo HDD_DISKS= ./scripts/host-storage.sh --apply` sets up the SSD alone and leaves the magnetic drives for a later run.
 3. **Docker.** `sudo apt-get update` must be clean, then `amun docker`. Check `df -h /` does not grow after a `docker pull`.
 4. **Secrets.** `kauket request vulcan` on the host (once), `kauket approve` on the Mac, then `kauket get vulcan.cn_vulcan_env`.
 5. **Host steps and the stack.**

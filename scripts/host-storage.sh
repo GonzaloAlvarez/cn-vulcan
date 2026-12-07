@@ -26,6 +26,19 @@
 # or mirror it across both (`--type raid1 -m1`, up to the smaller drive). A
 # plain linear LV that spans both drives is lost when either fails.
 #
+# SSD only (leave the magnetic drives alone for now): pass an empty list,
+#   sudo HDD_DISKS= ./scripts/host-storage.sh --apply
+# and run the script again without it later to add VG hdd.
+#
+# A wiped partition table does not mean an empty disk. Old filesystems and LVM
+# volumes survive underneath and reappear the moment a partition is created at
+# the same offset (all three of vulcan's disks were like that: an old Proxmox
+# install, half of a 2 TB datastore, a Windows system disk). After partitioning,
+# the script therefore probes the new partition and STOPS if it finds anything;
+# ALLOW_OLD_DATA=1 wipes the signature and continues, once you have decided the
+# old contents can go. An old LVM PV that is still part of a volume group must
+# be released by hand first (sudo pvremove -ff -y <partition>).
+#
 # Rehearsal on scratch devices (loop files, a VM): override the variables below,
 # e.g. SSD_DISK=/dev/loop10 HDD_DISKS="/dev/loop11 /dev/loop12" SSD_VG=t_ssd
 #      HDD_VG=t_hdd DOCKER_LV_SIZE=200M CI_LV_SIZE=300M
@@ -33,7 +46,7 @@ set -euo pipefail
 export PATH="/usr/sbin:/sbin:$PATH"
 
 SSD_DISK="${SSD_DISK:-/dev/disk/by-id/ata-SAMSUNG_MZ7LN512HCHP-000H1_S1ZNNXAG802828}"
-HDD_DISKS="${HDD_DISKS:-/dev/disk/by-id/ata-ST1000DX001-1NS162-SSHD_Z4YDR094 /dev/disk/by-id/ata-WDC_WD5000AAKX-60U6AA0_WD-WCC2E3YD1AYD}"
+HDD_DISKS="${HDD_DISKS-/dev/disk/by-id/ata-ST1000DX001-1NS162-SSHD_Z4YDR094 /dev/disk/by-id/ata-WDC_WD5000AAKX-60U6AA0_WD-WCC2E3YD1AYD}"
 SSD_VG="${SSD_VG:-ssd}"
 HDD_VG="${HDD_VG:-hdd}"
 DOCKER_LV_SIZE="${DOCKER_LV_SIZE:-80G}"
@@ -79,8 +92,10 @@ disk_state() {
   [[ "$n" == "1" ]] || { echo "dirty:$n partitions"; return; }
   part="$(first_part "$dev")"
   ptype="$(blkid -o value -s TYPE "$part" 2>/dev/null || true)"
-  [[ "$ptype" == "LVM2_member" ]] || { echo "dirty:partition $part holds '${ptype:-unknown}'"; return; }
-  echo "done"
+  [[ "$ptype" == "LVM2_member" ]] && { echo "done"; return; }
+  # One partition with something else in it: either a real filesystem, or the
+  # leftover of an earlier run of this script that stopped on old data.
+  echo "stale:${ptype:-empty}"
 }
 
 root_disk() {
@@ -111,6 +126,10 @@ UNKNOWN=0
 for d in "${ALL_DISKS[@]}"; do
   case "${STATE[$d]}" in
     dirty:*) die "$d is not pristine (${STATE[$d]#dirty:}). Nothing was changed. Clear it by hand if it is really meant for this layout." ;;
+    stale:*)
+      [[ "${ALLOW_OLD_DATA:-0}" == 1 || "${STATE[$d]}" == stale:empty ]] \
+        || die "$d has one partition holding old '${STATE[$d]#stale:}' contents. Nothing was changed.
+       Look at what it is first; if it can go, re-run with ALLOW_OLD_DATA=1." ;;
     unknown) UNKNOWN=1 ;;
   esac
 done
@@ -125,15 +144,20 @@ log "plan:"
 for d in "${ALL_DISKS[@]}"; do
   case "${STATE[$d]}" in
     pristine) echo "  $d: GPT label + one Linux LVM partition, pvcreate" ;;
+    stale:*)  echo "  $d: existing partition, WIPE its old '${STATE[$d]#stale:}' signature, pvcreate" ;;
     unknown)  echo "  $d: (not inspected) GPT label + one Linux LVM partition, pvcreate — only if it turns out pristine" ;;
     *)        echo "  $d: already partitioned as an LVM PV — skip" ;;
   esac
 done
 echo "  VG $SSD_VG  <- $SSD_DISK"
-echo "  VG $HDD_VG  <- ${HDDS[*]}"
 echo "  LV $SSD_VG/docker $DOCKER_LV_SIZE ext4 (label vulcan-docker)"
 echo "  LV $SSD_VG/ci     $CI_LV_SIZE ext4 (label vulcan-ci)"
-echo "  VG $HDD_VG keeps all its space unallocated"
+if (( ${#HDDS[@]} )); then
+  echo "  VG $HDD_VG  <- ${HDDS[*]}"
+  echo "  VG $HDD_VG keeps all its space unallocated"
+else
+  echo "  VG $HDD_VG: skipped (HDD_DISKS is empty)"
+fi
 
 if (( ! APPLY )); then
   echo
@@ -154,7 +178,23 @@ for d in "${ALL_DISKS[@]}"; do
     settle
     p="$(first_part "$d")"
     [[ -n "$p" ]] || die "no partition appeared on $d after sfdisk"
+    old_sig="$(blkid -p -o value -s TYPE "$p" 2>/dev/null || true)"
+    if [[ -n "$old_sig" ]]; then
+      if [[ "${ALLOW_OLD_DATA:-0}" == 1 ]]; then
+        log "old '$old_sig' contents found on $p — wiping the signature (ALLOW_OLD_DATA=1)"
+        wipefs --all --quiet "$p"
+      else
+        die "$p holds old '$old_sig' contents that were hidden under the wiped partition table.
+       Nothing on it was overwritten. Look at what it is first (lsblk -f, sudo pvs); if it can go,
+       re-run with ALLOW_OLD_DATA=1 (an old LVM PV in a volume group needs: sudo pvremove -ff -y $p)."
+      fi
+    fi
     log "pvcreate $p"
+    pvcreate -y -q "$p"
+  elif [[ "${STATE[$d]}" == stale:* ]]; then
+    p="$(first_part "$d")"
+    log "wiping the old '${STATE[$d]#stale:}' signature on $p, pvcreate"
+    wipefs --all --quiet "$p"
     pvcreate -y -q "$p"
   else
     p="$(first_part "$d")"
@@ -178,8 +218,10 @@ ensure_vg() {  # ensure_vg NAME PV...
   fi
 }
 ensure_vg "$SSD_VG" "${PART[$SSD_DISK]}"
-hdd_parts=(); for d in "${HDDS[@]}"; do hdd_parts+=("${PART[$d]}"); done
-ensure_vg "$HDD_VG" "${hdd_parts[@]}"
+if (( ${#HDDS[@]} )); then
+  hdd_parts=(); for d in "${HDDS[@]}"; do hdd_parts+=("${PART[$d]}"); done
+  ensure_vg "$HDD_VG" "${hdd_parts[@]}"
+fi
 
 ensure_lv() {  # ensure_lv VG NAME SIZE LABEL
   local vg="$1" name="$2" size="$3" label="$4" dev="/dev/$1/$2"
@@ -202,8 +244,9 @@ ensure_lv "$SSD_VG" ci     "$CI_LV_SIZE"     vulcan-ci
 
 echo
 log "result:"
-pvs -o pv_name,vg_name,pv_size,pv_free
-vgs -o vg_name,pv_count,lv_count,vg_size,vg_free "$SSD_VG" "$HDD_VG"
-lvs -o lv_name,vg_name,lv_size "$SSD_VG" "$HDD_VG" 2>/dev/null || true
+RESULT_VGS=("$SSD_VG"); if (( ${#HDDS[@]} )); then RESULT_VGS+=("$HDD_VG"); fi
+pvs -o pv_name,vg_name,pv_size,pv_free 2>/dev/null
+vgs -o vg_name,pv_count,lv_count,vg_size,vg_free "${RESULT_VGS[@]}"
+lvs -o lv_name,vg_name,lv_size "${RESULT_VGS[@]}" 2>/dev/null || true
 echo
 log "next: sudo ./scripts/host-boot.sh"
