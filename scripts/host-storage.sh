@@ -16,6 +16,9 @@
 # the partition is the PV. Mounting and fstab are scripts/host-boot.sh's job.
 #
 # Safety: disks are addressed by /dev/disk/by-id (model + serial), never sdX.
+# The kernel names are NOT stable: on vulcan the SSD was sdc at install time and
+# sda after the next reboot. Use the by-id paths for anything done by hand too
+# (pvremove, wipefs, smartctl): /dev/disk/by-id/<id> and <id>-part1.
 # A disk is acted on only when it is PRISTINE (no partitions and no signature
 # other than an empty GPT label). A disk that already carries the expected
 # layout is skipped, so a re-run is a no-op. Anything else aborts before the
@@ -74,14 +77,21 @@ first_part() {  # first partition node of a disk, empty if none
 }
 part_count() { lsblk -nrpo NAME,TYPE "$1" | awk '$2=="part"' | wc -l | tr -d ' '; }
 
-# pristine | done | dirty:<why>
+# pristine | done | stale:<type> | unknown | dirty:<why>
 disk_state() {
-  local dev="$1" n sigs part ptype
+  local dev="$1" n sigs part ptype=""
   [[ -b "$dev" ]] || { echo "dirty:not a block device"; return; }
   # Signatures can only be read as root. Without it the disk would LOOK clean.
   [[ -r "$dev" ]] || { echo "unknown"; return; }
-  if lsblk -nro MOUNTPOINTS "$dev" | grep -q .; then echo "dirty:something on it is mounted"; return; fi
   n="$(part_count "$dev")"
+  if [[ "$n" == "1" ]]; then
+    part="$(first_part "$dev")"
+    ptype="$(blkid -o value -s TYPE "$part" 2>/dev/null || true)"
+    # Already an LVM PV: ours from an earlier run (its volumes may well be
+    # mounted and in use by now) or a foreign one, which ensure_vg refuses.
+    [[ "$ptype" == "LVM2_member" ]] && { echo "done"; return; }
+  fi
+  if lsblk -nro MOUNTPOINTS "$dev" | grep -q .; then echo "dirty:something on it is mounted"; return; fi
   if [[ "$n" == "0" ]]; then
     sigs="$(wipefs --no-act --noheadings --output TYPE "$dev" 2>/dev/null | sort -u | tr '\n' ' ')"
     for s in $sigs; do
@@ -90,9 +100,6 @@ disk_state() {
     echo pristine; return
   fi
   [[ "$n" == "1" ]] || { echo "dirty:$n partitions"; return; }
-  part="$(first_part "$dev")"
-  ptype="$(blkid -o value -s TYPE "$part" 2>/dev/null || true)"
-  [[ "$ptype" == "LVM2_member" ]] && { echo "done"; return; }
   # One partition with something else in it: either a real filesystem, or the
   # leftover of an earlier run of this script that stopped on old data.
   echo "stale:${ptype:-empty}"
